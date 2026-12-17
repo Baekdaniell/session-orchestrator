@@ -894,10 +894,16 @@ class Tray:
         self.board.reload()
         snap = None
         if ok:
+            t0 = time.time()
             try:
                 snap = self.get("/api/live", token=True, timeout=2.5)
+                self.last_snap, self.last_snap_at = snap, t0
             except Exception as e:
-                log("live:", e)
+                # 한 번 늦었다고 숫자 · 알림을 빈 상태로 계산하지 않는다: 30초 안의 직전 스냅숏을 그대로 쓴다
+                age = t0 - getattr(self, "last_snap_at", 0)
+                if age <= 30:
+                    snap = getattr(self, "last_snap", None)
+                log("live:", e, f"({time.time() - t0:.1f}초)", f"· 직전 스냅숏 {age:.0f}초 전 것 사용" if snap else "· 쓸 스냅숏 없음")
         ctl = self.board.control
         waiting = self.board.waiting()
         sessions = (snap or {}).get("sessions") or {}
@@ -1293,6 +1299,26 @@ def install():
     print("트레이를 띄웠습니다(이미 떠 있으면 그대로).")
 
 
+SERVER_LOG_MAX = 2_000_000
+
+
+def rotate_server_log(p, limit=SERVER_LOG_MAX):
+    """서버 로그가 limit 을 넘으면 .1 로 옮기고 새로 시작한다(트레이를 켤 때 한 번). 옮기면서 주소에 실린 토큰 · 연결 코드를
+    가린다 — 예전 판이 /api/transcript?t=… 를 그대로 적어 두었다. 실패해도 트레이는 뜬다."""
+    try:
+        if not p.exists() or p.stat().st_size <= limit:
+            return False
+        keep = p.with_name(p.name + ".1")
+        secret = re.compile(r"([?&][tc]=)[^&\s\"]+")
+        with open(p, "r", encoding="utf-8", errors="replace") as f, open(keep, "w", encoding="utf-8") as g:
+            for line in f:
+                g.write(secret.sub(r"\1***", line))
+        open(p, "w", encoding="utf-8").close()
+        return True
+    except OSError:
+        return False
+
+
 def main():
     if "--install" in sys.argv:
         return install()
@@ -1312,6 +1338,7 @@ def main():
     if sys.stdout is None or sys.stderr is None:  # pythonw: 서버 접근 로그·트래커 오류가 갈 곳
         try:
             make_writable(ROOT / "tray-server.log")
+            rotate_server_log(ROOT / "tray-server.log")
             f = open(ROOT / "tray-server.log", "a", encoding="utf-8", buffering=1)
         except OSError:  # 로그 파일을 못 열어도 트레이는 뜬다
             f = open(os.devnull, "w", encoding="utf-8")

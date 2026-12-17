@@ -428,10 +428,16 @@ class Agent:
         self.board.reload()
         snap = None
         if self.ok:
+            t0 = time.time()
             try:
                 snap = self.get("/api/live", token=True, timeout=2.5)
+                self.last_snap, self.last_snap_at = snap, t0
             except Exception as e:
-                log("live:", e)
+                # 한 번 늦었다고 숫자 · 알림을 빈 상태로 계산하지 않는다: 30초 안의 직전 스냅숏을 그대로 쓴다(트레이와 같은 규칙)
+                age = t0 - getattr(self, "last_snap_at", 0)
+                if age <= 30:
+                    snap = getattr(self, "last_snap", None)
+                log("live:", e, f"({time.time() - t0:.1f}초)", f"· 직전 스냅숏 {age:.0f}초 전 것 사용" if snap else "· 쓸 스냅숏 없음")
         live, eff, running, asking = tally(self.board, snap)
         self.live_titles = {k: e.get("title") for k, e in live.items() if e.get("title")}
         out = (((snap or {}).get("totals") or {}).get("today") or {}).get("output_tokens", 0)

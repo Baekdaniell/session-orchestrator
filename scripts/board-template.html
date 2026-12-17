@@ -1190,8 +1190,15 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   function resOf(r) { return r.stale && r.stale.text ? '↻ ' + r.stale.text : r.result; }
   function orderSig() { return GROUPS.map((g) => sorted(g).map((r) => sidOf(r) || r.cli || r.session).join(',')).join('|'); }
   const count = (g) => byStatus(g.status).length;
-  const judged = rows.length ? rows[0].judged_at : '—';
-  const FOOT = '상태는 각 세션의 마지막 대화로 추정한 값이에요. 관제 세션에서 /board 를 실행하면 이 파일이 다시 만들어지니 새로고침하세요. 정리 후보는 보관하지 않았고, 보관은 세션을 지목해 요청할 때만 해요.';
+  // 판정 기준 = 가장 최근 판정 시각. 사흘 넘게 낡았으면 며칠 전인지와, 열은 자동으로 정해지고 있음을 같이 적는다
+  const judged = (() => {
+    let best = '', bt = 0;
+    for (const r of rows) { const t = mdTs(r.judged_at); if (t > bt) { bt = t; best = r.judged_at; } }
+    if (!best) return '—';
+    const days = Math.floor((Date.now() - bt) / 86400000);
+    return days >= 3 ? best + ' (' + days + '일 전 — 열은 자동 분류, 할 일 · 요약만 그때 것)' : best;
+  })();
+  const FOOT = '열(실행 중 · 내 답 대기 · 완료 · 정리 후보)은 세션의 실시간 상태와 Claude 앱의 턴 판정으로 자동으로 정해져요. 할 일 · 요약은 관제 세션에서 /board 를 실행할 때 다시 써요. 정리 후보는 보관하지 않았고, 보관은 세션을 지목해 요청할 때만 해요.';
   // 로고 A(파비콘·트레이와 같은 모양). 제목 옆에 붙인다
   // 페이지 안 로고 · 「Session Orchestrator」 제목은 뺐다(11-19): 창 제목줄(앱 창 · 탭)에 같은 로고 · 이름이 이미 있어 두 번 보였다
   const HELLO = '세션 이름을 누르면 Claude 앱에서 바로 열려요. 처음 한 번만 "열기"를 허용하면 돼요.';
@@ -2438,15 +2445,17 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
     if (day === conv.lastDay) return null;
     conv.lastDay = day; return el('div', 'day', '— ' + day + ' —');
   };
-  const convUrl = (q) => API + '/api/transcript?t=' + encodeURIComponent(TOKEN)
-    + (conv.sid.startsWith('cli:') ? '&cli=' + encodeURIComponent(conv.sid.slice(4)) : '&sid=' + encodeURIComponent(conv.sid)) + q;
+  // 토큰은 주소가 아니라 헤더로 보낸다(주소는 서버 로그에 남는다)
+  const convUrl = (q) => API + '/api/transcript?'
+    + (conv.sid.startsWith('cli:') ? 'cli=' + encodeURIComponent(conv.sid.slice(4)) : 'sid=' + encodeURIComponent(conv.sid)) + q;
+  const convGet = (q) => fetch(convUrl(q), { headers: { 'X-Board-Token': TOKEN } });
   const convLoad = async (sid) => {
     clearInterval(conv.timer);
     Object.assign(conv, { sid, start: 0, end: 0, busy: false, lastDay: '' });
     convScroller().scrollTop = 0;  // 다른 카드를 열면 맨 위부터
     const box = convBox(); box.textContent = ''; box.append(el('span', 'nosum', '불러오는 중…'));
     try {
-      const r = await fetch(convUrl('')).then((x) => x.ok ? x.json() : Promise.reject(new Error(x.status === 404 ? '이 세션의 대화 파일을 못 찾았어요' : 'HTTP ' + x.status)));
+      const r = await convGet(('')).then((x) => x.ok ? x.json() : Promise.reject(new Error(x.status === 404 ? '이 세션의 대화 파일을 못 찾았어요' : 'HTTP ' + x.status)));
       if (conv.sid !== sid) return;
       box.textContent = '';
       if (r.more) box.append(moreBtn());
@@ -2461,7 +2470,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
     if (conv.busy || !conv.sid || drawer.classList.contains('hidden') || document.hidden) return;
     conv.busy = true;
     try {
-      const r = await fetch(convUrl('&after=' + conv.end)).then((x) => x.ok ? x.json() : null);
+      const r = await convGet(('&after=' + conv.end)).then((x) => x.ok ? x.json() : null);
       if (r && r.items.length && conv.sid) {
         const box = convBox(), sc = convScroller(); const atEnd = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 40;
         box.querySelectorAll(':scope > .nosum').forEach((x) => x.remove());
@@ -2478,7 +2487,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
     b.addEventListener('click', async () => {
       b.disabled = true; b.textContent = '불러오는 중…';
       try {
-        const r = await fetch(convUrl('&before=' + conv.start)).then((x) => x.json());
+        const r = await convGet(('&before=' + conv.start)).then((x) => x.json());
         const sc = convScroller(); const h0 = sc.scrollHeight;
         const frag = document.createDocumentFragment();
         if (r.more) frag.append(moreBtn());
@@ -2822,7 +2831,11 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
     if (e && e.state === 'asking' && !(e.ask && e.ask.weak) && (r.judged !== '정리 후보' || (e.ts && e.ts * 1000 > mdTs(r.judged_at)))) return '내 답 대기';
     // 판정 뒤에 작업자가 앱(또는 상황판 채팅)에서 직접 답했고 세션이 다시 쉬고 있으면 판정은 낡은 것 → 완료
     if (e && e.state === 'idle' && e.uts && e.uts * 1000 > mdTs(r.judged_at)) return '완료';
-    if (r.judged === '실행 중' && e && e.state === 'idle') return '완료';
+    if (r.judged === '실행 중' && e && e.state === 'idle') return e.auto === '정리 후보' ? '정리 후보' : '완료';
+    // 관제 판정 없이 오가는 것(서버 auto — 토 · 일 뺀 72시간): 완료인데 그만큼 조용하면 정리 후보(할 일 · 기한이 남았으면 그대로),
+    // 정리 후보인데 그 뒤 다시 움직였으면 완료
+    if (e && e.auto === '정리 후보' && r.judged === '완료' && !hasTodo(r) && !r.due) return '정리 후보';
+    if (e && e.auto === '완료' && r.judged === '정리 후보' && e.ts && e.ts * 1000 > mdTs(r.judged_at) + 60000) return '완료';
     return r.judged;
   };
   // 열에 있는 이유(11-19): 열(분류)은 「작업자가 할 일」 기준이고, 상세 창의 실시간 「세션 동작」은 세션이 지금 하는 일이라
@@ -3055,20 +3068,20 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
       }
       for (const x of extra) {
         const e = d.sessions[x.sid] || {};
-        const want = (e.state === 'working' || e.state === 'waiting_tool') ? '실행 중' : e.state === 'asking' ? '내 답 대기' : '완료';
+        const want = e.auto || ((e.state === 'working' || e.state === 'waiting_tool') ? '실행 중' : e.state === 'asking' ? '내 답 대기' : '완료');
         const have = rows.find((r) => r.auto && sidOf(r) === x.sid);
         if (have) { have.ts = e.ts; if (have.status !== want) { have.status = have.judged = want; changed = true; } continue; }
-        rows.push({ synthetic: true, auto: true, ts: e.ts, session: (x.title || '새 세션') + ' · 판정 전', status: want, judged: want,
+        rows.push({ synthetic: true, auto: true, ts: e.ts, session: (x.title || '새 세션') + ' · 자동', status: want, judged: want,
           section: '미분류', todo: '없음', due: '', result: e.text || e.label || '', last_active: e.last || '', handed_by: '', judged_at: '',
           link: 'claude://claude.ai/epitaxy/' + x.sid });
         changed = true;
       }
       for (const u of run) {
-        const want = (u.state === 'working' || u.state === 'waiting_tool') ? '실행 중' : u.state === 'asking' ? '내 답 대기' : '완료';
+        const want = u.auto || ((u.state === 'working' || u.state === 'waiting_tool') ? '실행 중' : u.state === 'asking' ? '내 답 대기' : '완료');
         const have = rows.find((r) => r.synthetic && r.cli === u.cli);
         if (have) { have.ts = u.ts; if (have.status !== want) { have.status = have.judged = want; changed = true; } continue; }
         // 제목은 대화 파일의 사이드바 제목(custom-title)을 쓴다. 없으면 cli id 앞자리
-        rows.push({ synthetic: true, cli: u.cli, ts: u.ts, title0: u.title || '', session: (u.title ? u.title + ' · 판정 전' : '새 세션 · ' + u.cli.slice(0, 8)), status: want, judged: want,
+        rows.push({ synthetic: true, cli: u.cli, ts: u.ts, title0: u.title || '', session: (u.title ? u.title + ' · 자동' : '새 세션 · ' + u.cli.slice(0, 8)), status: want, judged: want,
           section: '미분류', todo: '없음', due: '', result: u.text || u.label, last_active: u.last, handed_by: '', judged_at: '', link: '' });
         changed = true;
       }

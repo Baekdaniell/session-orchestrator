@@ -113,6 +113,24 @@ STATES = ("done", "working", "inbox")
 MARKABLE = ("내 답 대기", "완료", "정리 후보")  # 카드 상태 드롭다운으로 작업자가 직접 옮길 수 있는 열(실행 중은 실시간 상태라 제외)
 _MARK_LOCK = threading.Lock()
 STATIC = {"/session-board.html", "/board-snippet.css"}  # 이 둘만 정적으로 내준다
+QUIET_OK = ("/api/host/state", "/api/host/paired", "/api/transcript", "/api/doc/list")  # 잘 되면 로그에 안 적는 폴링
+SECRET_QS = re.compile(r"([?&][tc]=)[^&\s\"]+")  # 주소에 실린 토큰 · 연결 코드
+SLOW_LIVE = 1.0  # /api/live 를 만드는 데 이보다 오래 걸리면 단계별 시간을 로그에 남긴다(트레이는 2.5초에 포기한다)
+CLEANUP_HOURS = 72  # 쉬는 세션이 토 · 일을 뺀 시간으로 이만큼 넘게 조용하면 정리 후보
+
+
+def biz_hours_since(ts, now=None) -> float:
+    """ts(epoch) 부터 지금까지에서 토 · 일을 뺀 시간. 3주 넘으면 세지 않고 큰 값."""
+    now = now or time.time()
+    if now - ts > 21 * 86400:
+        return 9999.0
+    h, t = 0.0, float(ts)
+    while t < now:
+        step = min(3600.0, now - t)
+        if time.localtime(t).tm_wday < 5:
+            h += step / 3600.0
+        t += step
+    return h
 
 
 class AppSessions:
@@ -123,6 +141,9 @@ class AppSessions:
         self.dir = None
         self.dir_at = 0.0
         self.cache = {}  # 파일 → (mtime, 요약)
+        self.lock = threading.Lock()
+        self.out = {}  # 직전 결과(뒤 스레드가 1초마다 바꿔 끼운다)
+        self.thread = None
 
     def _pick_dir(self):
         local = os.environ.get("LOCALAPPDATA")
@@ -141,7 +162,29 @@ class AppSessions:
         return best
 
     def records(self):
-        """{사이드바 id: {cli: [대화 파일 id…], title, archived}}"""
+        """{사이드바 id: {cli: [대화 파일 id…], title, archived}} — 뒤에서 1초마다 다시 읽어 둔 직전 결과를 바로 준다.
+        기록 파일이 100개 넘고 하나가 0.5MB 쯤이라(실측 113개 · 52MB, 처음 읽기 0.7초 · 서버 시작 때는 대화 파일 읽기와 겹쳐 3초+)
+        묻는 스레드가 직접 읽으면 /api/live 가 트레이의 2.5초 제한을 넘겼다(한 번에 네 번 부르고, SSE · 트레이 · 페이지가 겹쳐 읽음).
+        처음 읽기가 끝나기 전엔 빈 결과 — 부르는 쪽은 빈 결과면 아무것도 빼지 않는다."""
+        with self.lock:
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._loop, name="app-records", daemon=True)
+                self.thread.start()
+        return self.out
+
+    def _loop(self):
+        while True:
+            t0 = time.perf_counter()
+            try:
+                self.out = self._records()
+            except Exception:
+                pass
+            took = time.perf_counter() - t0
+            if took > SLOW_LIVE:
+                print(f"{time.strftime('%m-%d %H:%M:%S')} slow app-records: {took:.2f}s ({len(self.out)}개)", file=sys.stderr, flush=True)
+            time.sleep(1.0)
+
+    def _records(self):
         now = time.time()
         if self.dir is None or now - self.dir_at > 60:
             try:
@@ -258,10 +301,14 @@ class Handler(SimpleHTTPRequestHandler):
 
     # 상태 폴링은 로그에서 뺀다(2초마다 찍혀서 시끄럽다)
     def log_message(self, fmt, *args):
-        if args and any(x in str(args[0]) for x in ("/api/status", "/api/live", "/api/stream", "/api/health")):
+        line = str(args[0]) if args else ""
+        if any(x in line for x in ("/api/status", "/api/live", "/api/stream", "/api/health")):
             return
-        if args and "/pair?" in str(args[0]):  # 연결 코드는 기록에 남기지 않는다(로그 파일은 다른 세션도 읽을 수 있다)
-            args = (re.sub(r"([?&]c=)[^&\s]+", r"\1***", str(args[0])),) + args[1:]
+        # 상세 창이 2~3초마다 묻는 것들: 잘 된 응답은 안 적는다(로그의 대부분이 이 줄이었다). 실패는 적는다
+        if len(args) > 1 and str(getattr(args[1], "value", args[1])).startswith("2") and any(x in line for x in QUIET_OK):
+            return
+        if args:  # 토큰(t) · 연결 코드(c)는 기록에 남기지 않는다(로그 파일은 다른 세션도 읽을 수 있다)
+            args = (SECRET_QS.sub(r"\1***", line),) + args[1:]
         super().log_message(fmt, *args)
 
     def end_headers(self):
@@ -307,14 +354,30 @@ class Handler(SimpleHTTPRequestHandler):
     def _live(self):
         if not self.tracker:
             return {"ready": False}
-        snap = self.tracker.snapshot(self.mapping(), self.names(), self.archived(), procs=self._procs())
+        t0 = time.perf_counter()
+        mapping, names, arch = self.mapping(), self.names(), self.archived()
+        t1 = time.perf_counter()
+        procs = self._procs()
+        t2 = time.perf_counter()
+        snap = self.tracker.snapshot(mapping, names, arch, procs=procs)
+        t3 = time.perf_counter()
+        try:
+            return self._live_rest(snap, mapping)
+        finally:
+            t4 = time.perf_counter()
+            if t4 - t0 > SLOW_LIVE:  # 트레이의 「live: timed out」 원인을 가리려고 단계별로 남긴다
+                print(f"{time.strftime('%m-%d %H:%M:%S')} slow live: {t4 - t0:.2f}s 기록·짝 {t1 - t0:.2f} · 프로세스 {t2 - t1:.2f}"
+                      f" · 스냅숏 {t3 - t2:.2f} · 나머지 {t4 - t3:.2f}", file=sys.stderr, flush=True)
+
+    def _live_rest(self, snap, mapping):
         # 판정 행에 없지만 앱 기록으로 짝지어진 세션(판정 전 새 세션) → 페이지가 링크 있는 임시 카드로 그린다
         self._board_map()
         recs = self.app_records()
         snap["extra"] = [{"sid": sid, "title": (recs.get(sid) or {}).get("title") or e.get("title") or ""}
                          for sid, e in (snap.get("sessions") or {}).items() if sid not in self._map[3] and sid in recs]
         self._apply_app_state(snap, recs)
-        self._apply_host(snap, self.mapping())
+        self._apply_host(snap, mapping)
+        self._apply_auto(snap)
         # 판정 행인데 앱 기록에 없거나(삭제) 보관된 세션 → 페이지·트레이가 뺀다. 기록을 못 읽으면(빈 결과) 아무것도 빼지 않는다
         snap["gone"] = [sid for sid in self._map[3] if sid not in recs or recs[sid]["archived"]] if recs else []
         return snap
@@ -363,6 +426,25 @@ class Handler(SimpleHTTPRequestHandler):
         for u in snap.get("unmapped") or []:  # 앱 기록과 짝이 없으면 판정할 길이 없으니 추정 질문은 weak
             if u.get("state") == "asking" and (u.get("ask") or {}).get("kind") == "text":
                 u["ask"]["weak"] = True
+
+    @staticmethod
+    def _apply_auto(snap):
+        """관제 판정 없이 정하는 열(auto). 실시간 상태 + 앱 판정(위 _apply_app_state 가 이미 반영) + 조용한 시간으로만 정한다.
+        - 도는 중 → 실행 중 / 질문을 남기고 멈춤(weak 제외) → 내 답 대기
+        - 쉬는 중: 토 · 일 뺀 72시간 넘게 조용하면 정리 후보, 아니면 완료
+        페이지는 판정 전 세션에 이 값을 그대로 쓰고, 판정 행에는 「완료 ↔ 정리 후보」를 오가는 데만 쓴다
+        (할 일 · 요약은 대화를 읽어야 해서 관제 몫으로 남는다)."""
+        now = time.time()
+        for e in list((snap.get("sessions") or {}).values()) + list(snap.get("unmapped") or []):
+            st = e.get("state")
+            if st in ("working", "waiting_tool"):
+                e["auto"] = "실행 중"
+            elif st == "asking" and not (e.get("ask") or {}).get("weak"):
+                e["auto"] = "내 답 대기"
+            elif e.get("ts") and biz_hours_since(e["ts"], now) > CLEANUP_HOURS:
+                e["auto"] = "정리 후보"
+            else:
+                e["auto"] = "완료"
 
     def _mark(self, sid, status):
         """판정 행 하나의 열을 작업자가 직접 바꾼다. judged_at 은 지금, marked_at 은 그 시각(초) — 페이지·트레이는
